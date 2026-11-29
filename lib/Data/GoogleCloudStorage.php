@@ -185,8 +185,10 @@ class GoogleCloudStorage extends AbstractData
         try {
             $this->_bucket->object($name)->delete();
         } catch (NotFoundException $e) {
-            // ignore if already deleted
+            // already deleted
+            return false;
         }
+        return true;
     }
 
     /**

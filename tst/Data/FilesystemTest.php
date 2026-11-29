@@ -64,6 +64,14 @@ class FilesystemTest extends TestCase
         $this->assertFalse($this->_model->read(Helper::getPasteId()), 'paste can no longer be found');
     }
 
+    public function testDeleteReturnsTrueOnlyOnce()
+    {
+        $paste = Helper::getPaste();
+        $this->_model->create(Helper::getPasteId(), $paste);
+        $this->assertTrue($this->_model->delete(Helper::getPasteId()), 'first delete removes the paste');
+        $this->assertFalse($this->_model->delete(Helper::getPasteId()), 'second delete finds nothing to remove');
+    }
+
     public function testFileBasedAttachmentStoreWorks()
     {
         $this->_model->delete(Helper::getPasteId());

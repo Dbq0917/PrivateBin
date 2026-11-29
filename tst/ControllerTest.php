@@ -837,6 +837,19 @@ class ControllerTest extends TestCase
         $response = json_decode($content, true);
         $this->assertEquals(0, $response['status'], 'outputs status');
         $this->assertFalse($this->_data->exists(Helper::getPasteId()), 'paste successfully deleted');
+
+        // a second read of the consumed paste must not return its contents again
+        $this->reset();
+        $_SERVER['QUERY_STRING'] = Helper::getPasteId();
+        $_GET[Helper::getPasteId()] = '';
+        $_SERVER['HTTP_X_REQUESTED_WITH'] = 'JSONHttpRequest';
+        ob_start();
+        new Controller;
+        $content = ob_get_contents();
+        ob_end_clean();
+        $response = json_decode($content, true);
+        $this->assertEquals(1, $response['status'], 'outputs error status');
+        $this->assertEquals('Document does not exist, has expired or has been deleted.', $response['message'], 'outputs error message');
     }
 
     /**

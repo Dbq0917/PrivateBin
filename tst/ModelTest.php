@@ -4,6 +4,8 @@ use Jdenticon\Identicon;
 use PHPUnit\Framework\TestCase;
 use PrivateBin\Configuration;
 use PrivateBin\Data\Database;
+use PrivateBin\Data\Filesystem;
+use PrivateBin\Exception\TranslatedException;
 use PrivateBin\Model;
 use PrivateBin\Model\Comment;
 use PrivateBin\Model\Paste;
@@ -101,6 +103,65 @@ class ModelTest extends TestCase
         $paste = $this->_model->getPaste(Helper::getPasteId());
         $this->assertFalse($paste->exists(), 'paste successfully deleted');
         $this->assertEquals([], $paste->getComments(), 'comment was deleted with paste');
+    }
+
+    public function testGetBurnAfterReadingConcurrentReads()
+    {
+        $burnPaste = Helper::getPaste();
+        $burnPaste['adata'][3] = 1;
+
+        // replays the paste on read, as a concurrent request may have read
+        // it before the first request deleted it
+        $store = new class(['dir' => $this->_path]) extends Filesystem {
+            private $_snapshot;
+
+            public function read($pasteid)
+            {
+                if ($this->_snapshot === null) {
+                    $this->_snapshot = parent::read($pasteid);
+                }
+                return $this->_snapshot;
+            }
+        };
+        $store->create(Helper::getPasteId(), $burnPaste);
+
+        $firstPaste = new Paste($this->_conf, $store);
+        $firstPaste->setId(Helper::getPasteId());
+        $secondPaste = new Paste($this->_conf, $store);
+        $secondPaste->setId(Helper::getPasteId());
+
+        $data = $firstPaste->get();
+        $this->assertEquals($burnPaste['ct'], $data['ct'], 'first read gets the paste contents');
+        $this->assertFalse($store->exists(Helper::getPasteId()), 'paste got consumed by first read');
+
+        // the second, concurrent read must not get the contents served again
+        $this->expectException(TranslatedException::class);
+        $secondPaste->get();
+    }
+
+    public function testGetBurnAfterReadingDeleteFailure()
+    {
+        $burnPaste = Helper::getPaste();
+        $burnPaste['adata'][3] = 1;
+
+        // store on which deleting the paste fails
+        $store = new class(['dir' => $this->_path]) extends Filesystem {
+            public function delete($pasteid)
+            {
+                return false;
+            }
+        };
+        $store->create(Helper::getPasteId(), $burnPaste);
+
+        $paste = new Paste($this->_conf, $store);
+        $paste->setId(Helper::getPasteId());
+        try {
+            $paste->get();
+            $this->fail('reading a burn after reading paste fails, if it could not be deleted');
+        } catch (TranslatedException $e) {
+            $this->assertEquals(64, $e->getCode(), 'outputs generic error code');
+        }
+        $this->assertTrue($store->exists(Helper::getPasteId()), 'paste is not consumed when its deletion failed');
     }
 
     public function testCommentDefaults()

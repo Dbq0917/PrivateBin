@@ -228,6 +228,10 @@ class S3Storage extends AbstractData
     {
         $name = $this->_getKey($pasteid);
 
+        // S3 deletes are idempotent, so check existence first to detect if
+        // this call is the one removing the paste
+        $exists = $this->exists($pasteid);
+
         try {
             $comments = $this->_listAllObjects($name . '/discussion/');
             foreach ($comments as $comment) {
@@ -252,6 +256,7 @@ class S3Storage extends AbstractData
         } catch (S3Exception $e) {
             // ignore if already deleted
         }
+        return $exists;
     }
 
     /**

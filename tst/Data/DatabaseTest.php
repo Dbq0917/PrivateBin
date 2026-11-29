@@ -94,6 +94,14 @@ class DatabaseTest extends TestCase
         $this->assertFalse($this->_model->read(Helper::getPasteId()), 'paste can no longer be found');
     }
 
+    public function testDeleteReturnsTrueOnlyOnce()
+    {
+        $paste = Helper::getPaste();
+        $this->_model->create(Helper::getPasteId(), $paste);
+        $this->assertTrue($this->_model->delete(Helper::getPasteId()), 'first delete removes the paste');
+        $this->assertFalse($this->_model->delete(Helper::getPasteId()), 'second delete finds nothing to remove');
+    }
+
     public function testDatabaseBasedAttachmentStoreWorks()
     {
         $error_log_setting = ini_get('error_log');

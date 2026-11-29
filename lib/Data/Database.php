@@ -216,19 +216,27 @@ class Database extends AbstractData
     /**
      * Delete a paste and its discussion.
      *
+     * The delete only locks the matching row, so concurrent deletes of the
+     * same paste are atomic and only one of them affects it.
+     *
      * @access public
      * @param  string $pasteid
+     * @return bool
      */
     public function delete($pasteid)
     {
-        $this->_exec(
+        $statement = $this->_db->prepare(
             'DELETE FROM "' . $this->_sanitizeIdentifier('paste') .
-            '" WHERE "dataid" = ?', [$pasteid]
+            '" WHERE "dataid" = ?'
         );
+        $statement->execute([$pasteid]);
+        $deleted = $statement->rowCount() > 0;
+        $statement->closeCursor();
         $this->_exec(
             'DELETE FROM "' . $this->_sanitizeIdentifier('comment') .
             '" WHERE "pasteid" = ?', [$pasteid]
         );
+        return $deleted;
     }
 
     /**
