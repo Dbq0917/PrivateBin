@@ -56,6 +56,15 @@ class Filesystem extends AbstractData
         self::ID_PATTERN . '*';
 
     /**
+     * glob() pattern of discussion directories under the configured path.
+     *
+     * @const string
+     */
+    const DISCUSSION_DIR_PATTERN = DIRECTORY_SEPARATOR . '[a-f0-9][a-f0-9]' .
+        DIRECTORY_SEPARATOR . '[a-f0-9][a-f0-9]' . DIRECTORY_SEPARATOR .
+        self::ID_PATTERN . '.discussion';
+
+    /**
      * first line in paste or comment files, to protect their contents from browsing exposed data directories
      *
      * @const string
@@ -129,29 +138,37 @@ class Filesystem extends AbstractData
     public function delete($pasteid)
     {
         $pastedir = $this->_dataid2path($pasteid);
-        if (is_dir($pastedir)) {
-            // Delete the paste itself.
-            $pastefile = $pastedir . $pasteid . '.php';
-            if (is_file($pastefile)) {
-                if (!unlink($pastefile)) {
-                    error_log('Error deleting paste: ' . $pastefile);
-                }
-            }
-
-            // Delete discussion if it exists.
-            $discdir = $this->_dataid2discussionpath($pasteid);
-            if (is_dir($discdir)) {
-                // Delete all files in discussion directory
-                foreach (new DirectoryIterator($discdir) as $file) {
-                    if ($file->isFile()) {
-                        if (!unlink($file->getPathname())) {
-                            error_log('Error deleting comment: ' . $file->getPathname());
-                        }
-                    }
-                }
-                rmdir($discdir);
-            }
+        if (!is_dir($pastedir)) {
+            return;
         }
+
+        // Remove the paste file while holding its exclusive lock. Comment
+        // writers take a shared lock on the same file and re-check that the
+        // paste still exists after acquiring it, so none can start writing
+        // after this point.
+        $pastefile = $pastedir . $pasteid . '.php';
+        $handle = @fopen($pastefile, 'r');
+        if ($handle !== false) {
+            @flock($handle, LOCK_EX);
+            if (is_file($pastefile) && !unlink($pastefile)) {
+                error_log('Error deleting paste: ' . $pastefile);
+            }
+            @flock($handle, LOCK_UN);
+            fclose($handle);
+        } elseif (is_file($pastefile) && !unlink($pastefile)) {
+            error_log('Error deleting paste: ' . $pastefile);
+        }
+
+        // If the paste file could not be removed, keep the discussion intact
+        // instead of orphaning its comments behind a still existing paste.
+        if ($this->_pasteFileExists($pasteid)) {
+            return;
+        }
+
+        // The paste is gone now, so no new comments can be accepted. Clean up
+        // the discussion without holding the lock, otherwise removing many
+        // comments would serialize all comment writes on this paste.
+        $this->_deleteDiscussion($pasteid);
     }
 
     /**
@@ -196,15 +213,56 @@ class Filesystem extends AbstractData
      */
     public function createComment($pasteid, $parentid, $commentid, array &$comment)
     {
+        // A paste without a paste file can no longer accept comments. This
+        // also converts legacy paste files, so the lock below uses the final
+        // file name.
+        if (!$this->exists($pasteid)) {
+            return false;
+        }
+        $pastefile = $this->_dataid2path($pasteid) . $pasteid . '.php';
+        $handle = @fopen($pastefile, 'r');
+        if ($handle === false) {
+            return false;
+        }
+        $locked = @flock($handle, LOCK_SH);
+        if (!$this->exists($pasteid)) {
+            if ($locked) {
+                @flock($handle, LOCK_UN);
+            }
+            fclose($handle);
+            return false;
+        }
+
         $storagedir = $this->_dataid2discussionpath($pasteid);
         $file = $storagedir . $pasteid . '.' . $commentid . '.' . $parentid . '.php';
         if (is_file($file)) {
+            if ($locked) {
+                @flock($handle, LOCK_UN);
+            }
+            fclose($handle);
             return false;
         }
         if (!is_dir($storagedir)) {
             mkdir($storagedir, 0700, true);
         }
-        return $this->_store($file, $comment);
+        $stored = $this->_store($file, $comment);
+
+        // A concurrent delete may have removed the paste while the comment was
+        // written. Do not leave that comment in an orphaned discussion
+        // directory.
+        if ($stored && !$this->exists($pasteid)) {
+            if (!unlink($file)) {
+                error_log('Error deleting orphaned comment: ' . $file);
+            }
+            @rmdir($storagedir);
+            $stored = false;
+        }
+
+        if ($locked) {
+            @flock($handle, LOCK_UN);
+        }
+        fclose($handle);
+        return $stored;
     }
 
     /**
@@ -368,7 +426,8 @@ class Filesystem extends AbstractData
     }
 
     /**
-     * Returns up to batch size number of paste ids that have expired
+     * Returns up to batch size number of paste ids that have expired or are
+     * left behind as orphaned discussion directories.
      *
      * @access private
      * @param  int $batchsize
@@ -376,8 +435,11 @@ class Filesystem extends AbstractData
      */
     protected function _getExpiredPastes($batchsize)
     {
-        $pastes = [];
-        $count = 0;
+        $pastes = $this->_getOrphanedDiscussionPastes();
+        $count = count($pastes);
+        if ($count >= $batchsize) {
+            return array_slice($pastes, 0, $batchsize);
+        }
         $opened = 0;
         $limit = $batchsize * 10; // try at most 10 times $batchsize pastes before giving up
         $time = time();
@@ -412,6 +474,82 @@ class Filesystem extends AbstractData
             }
         }
         return $pastes;
+    }
+
+    /**
+     * Returns paste IDs with a discussion directory but no paste file.
+     *
+     * @access private
+     * @return array
+     */
+    private function _getOrphanedDiscussionPastes()
+    {
+        $pastes = [];
+        if (!is_dir($this->_path)) {
+            return $pastes;
+        }
+        foreach (new GlobIterator($this->_path . self::DISCUSSION_DIR_PATTERN) as $dir) {
+            if (!$dir->isDir() || $dir->isLink()) {
+                continue;
+            }
+            $pasteid = $dir->getBasename('.discussion');
+            if (!$this->_pasteFileExists($pasteid)) {
+                $pastes[] = $pasteid;
+            }
+        }
+        return $pastes;
+    }
+
+    /**
+     * Test if a paste file exists, including legacy files without the .php
+     * suffix.
+     *
+     * @access private
+     * @param  string $pasteid
+     * @return bool
+     */
+    private function _pasteFileExists($pasteid)
+    {
+        $basePath = $this->_dataid2path($pasteid) . $pasteid;
+        return is_file($basePath . '.php') || is_file($basePath);
+    }
+
+    /**
+     * Delete a paste's discussion directory and everything in it.
+     *
+     * @access private
+     * @param  string $pasteid
+     */
+    private function _deleteDiscussion($pasteid)
+    {
+        $discdir = $this->_dataid2discussionpath($pasteid);
+        if (is_dir($discdir)) {
+            $this->_deleteDirectory($discdir);
+        }
+    }
+
+    /**
+     * Recursively delete a directory and its contents.
+     *
+     * @access private
+     * @param  string $dir
+     */
+    private function _deleteDirectory($dir)
+    {
+        foreach (new DirectoryIterator($dir) as $file) {
+            if ($file->isDot()) {
+                continue;
+            }
+            $pathname = $file->getPathname();
+            if ($file->isDir() && !$file->isLink()) {
+                $this->_deleteDirectory($pathname);
+            } elseif (!unlink($pathname)) {
+                error_log('Error deleting comment: ' . $pathname);
+            }
+        }
+        if (!rmdir($dir)) {
+            error_log('Error deleting discussion: ' . $dir);
+        }
     }
 
     /**

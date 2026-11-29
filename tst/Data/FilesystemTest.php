@@ -75,11 +75,50 @@ class FilesystemTest extends TestCase
         $this->assertEquals($original, $this->_model->read(Helper::getPasteId()));
     }
 
+    public function testDeletedPastesCannotGainComments()
+    {
+        $pasteid = Helper::getPasteId();
+        $comment = Helper::getComment();
+        $this->_model->delete($pasteid);
+        $paste = Helper::getPaste();
+        $this->assertTrue($this->_model->create($pasteid, $paste));
+        $this->_model->delete($pasteid);
+
+        $discussionPath = $this->_path . DIRECTORY_SEPARATOR . substr($pasteid, 0, 2) .
+            DIRECTORY_SEPARATOR . substr($pasteid, 2, 2) . DIRECTORY_SEPARATOR .
+            $pasteid . '.discussion' . DIRECTORY_SEPARATOR;
+        $this->assertFalse(
+            $this->_model->createComment($pasteid, $pasteid, Helper::getCommentId(), $comment),
+            'deleted paste cannot store a comment'
+        );
+        $this->assertFalse(is_dir($discussionPath), 'no discussion directory is recreated for a deleted paste');
+    }
+
+    public function testPurgeRemovesOrphanedDiscussions()
+    {
+        $pasteid = Helper::getRandomId();
+        $commentid = Helper::getCommentId();
+        $discussionPath = $this->_path . DIRECTORY_SEPARATOR . substr($pasteid, 0, 2) .
+            DIRECTORY_SEPARATOR . substr($pasteid, 2, 2) . DIRECTORY_SEPARATOR .
+            $pasteid . '.discussion' . DIRECTORY_SEPARATOR;
+        mkdir($discussionPath, 0700, true);
+        file_put_contents(
+            $discussionPath . $pasteid . '.' . $commentid . '.' . $pasteid . '.php',
+            Filesystem::PROTECTION_LINE . PHP_EOL . json_encode(Helper::getComment())
+        );
+
+        $this->_model->purge(10);
+
+        $this->assertFalse(is_dir($discussionPath), 'orphaned discussion directory was reclaimed');
+    }
+
     public function testCorruptCommentsAreIgnored()
     {
         $pasteid = Helper::getPasteId();
         $commentid = Helper::getCommentId();
         $comment = Helper::getComment();
+        $paste = Helper::getPaste();
+        $this->assertTrue($this->_model->create($pasteid, $paste));
         $this->assertTrue($this->_model->createComment($pasteid, $pasteid, $commentid, $comment));
 
         $discussionPath = $this->_path . DIRECTORY_SEPARATOR . substr($pasteid, 0, 2) .
