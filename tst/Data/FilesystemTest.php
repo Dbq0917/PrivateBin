@@ -115,33 +115,50 @@ class FilesystemTest extends TestCase
      */
     public function testPurge()
     {
-        mkdir($this->_path . DIRECTORY_SEPARATOR . '00', 0777, true);
         $expired = Helper::getPaste(['expire_date' => 1344803344]);
-        $paste = Helper::getPaste(['expire_date' => time() + 3600]);
-        $keys = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'x', 'y', 'z'];
+        $expireDate = time() + 3600;
+        $paste = Helper::getPaste(['expire_date' => $expireDate]);
+        $keys = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'];
         $ids = [];
         foreach ($keys as $key) {
             $ids[$key] = hash('fnv164', $key);
             $this->assertFalse($this->_model->exists($ids[$key]), "paste $key does not yet exist");
-            if (in_array($key, ['x', 'y', 'z'])) {
-                $this->assertTrue($this->_model->create($ids[$key], $paste), "store $key paste");
-            } elseif ($key === 'x') {
-                $data = Helper::getPaste();
-                $this->assertTrue($this->_model->create($ids[$key], $data), "store $key paste");
-            } else {
-                $this->assertTrue($this->_model->create($ids[$key], $expired), "store $key paste");
-            }
+            $this->assertTrue($this->_model->create($ids[$key], $expired), "store $key paste");
             $this->assertTrue($this->_model->exists($ids[$key]), "paste $key exists after storing it");
         }
+        $validId = hash('fnv164', 'valid');
+        $this->assertTrue($this->_model->create($validId, $paste), 'store valid paste');
+        $this->assertTrue($this->_model->exists($validId), 'valid paste exists after storing it');
+
+        // add a comment to one of the expired pastes, discussions get purged with their paste
+        $comment = Helper::getComment();
+        $this->assertTrue(
+            $this->_model->createComment($ids['a'], $ids['a'], Helper::getCommentId(), $comment),
+            'store comment on expired paste'
+        );
+
         $this->_model->purge(10);
         foreach ($ids as $key => $id) {
-            if (in_array($key, ['x', 'y', 'z'])) {
-                $this->assertTrue($this->_model->exists($id), "paste $key exists after purge");
-                $this->_model->delete($id);
-            } else {
-                $this->assertFalse($this->_model->exists($id), "paste $key was purged");
-            }
+            $this->assertFalse($this->_model->exists($id), "paste $key was purged");
         }
+        $this->assertFalse(
+            $this->_model->existsComment($ids['a'], $ids['a'], Helper::getCommentId()),
+            'comment was purged with expired paste'
+        );
+        $this->assertTrue($this->_model->exists($validId), 'valid paste exists after purge');
+
+        // the expiry index entries of the purged pastes got removed, the one of the valid paste remains
+        $this->assertEquals(
+            [$expireDate . '.' . $validId],
+            array_map('basename', glob($this->_path . DIRECTORY_SEPARATOR . 'expired' . DIRECTORY_SEPARATOR . '*')),
+            'expiry index only contains the valid paste'
+        );
+        $this->_model->delete($validId);
+        $this->assertEquals(
+            [],
+            glob($this->_path . DIRECTORY_SEPARATOR . 'expired' . DIRECTORY_SEPARATOR . '*'),
+            'expiry index is empty after deleting the valid paste'
+        );
     }
 
     public function testErrorDetection()
@@ -197,10 +214,12 @@ class FilesystemTest extends TestCase
             }
             file_put_contents($storagedir . $dataid . '.' . $commentid . '.' . $dataid, json_encode($comment));
         }
-        // check that all 10 pastes were converted after the purge
+        // check that all 10 pastes get converted when they are accessed
         $oldUmask = umask(0000);
         try {
-            $this->_model->purge(10);
+            foreach ($ids as $dataid => $storagedir) {
+                $this->_model->exists((string) $dataid);
+            }
         } finally {
             umask($oldUmask);
         }

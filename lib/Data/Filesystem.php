@@ -56,6 +56,13 @@ class Filesystem extends AbstractData
         self::ID_PATTERN . '*';
 
     /**
+     * name of the directory inside the data path that indexes expiring pastes
+     *
+     * @const string
+     */
+    const EXPIRED_DIR = 'expired';
+
+    /**
      * first line in paste or comment files, to protect their contents from browsing exposed data directories
      *
      * @const string
@@ -102,7 +109,11 @@ class Filesystem extends AbstractData
         if (!is_dir($storagedir)) {
             mkdir($storagedir, 0700, true);
         }
-        return $this->_store($file, $paste);
+        $created = $this->_store($file, $paste);
+        if ($created && !empty($paste['meta']['expire_date'])) {
+            $this->_indexExpiringPaste($pasteid, (int) $paste['meta']['expire_date']);
+        }
+        return $created;
     }
 
     /**
@@ -150,6 +161,13 @@ class Filesystem extends AbstractData
                     }
                 }
                 rmdir($discdir);
+            }
+        }
+
+        // Delete expiry index entries, if any exist.
+        foreach (new GlobIterator($this->_expiredDirPath() . '*.' . $pasteid) as $file) {
+            if ($file->isFile() && !unlink($file->getPathname())) {
+                error_log('Error deleting expiry index entry: ' . $file->getPathname());
             }
         }
     }
@@ -370,34 +388,61 @@ class Filesystem extends AbstractData
     /**
      * Returns up to batch size number of paste ids that have expired
      *
-     * @access private
+     * @access protected
      * @param  int $batchsize
      * @return array
      */
     protected function _getExpiredPastes($batchsize)
     {
         $pastes = [];
-        $count = 0;
-        $opened = 0;
-        $limit = $batchsize * 10; // try at most 10 times $batchsize pastes before giving up
-        $time = time();
-        $files = $this->getAllPastes();
-        shuffle($files);
-        foreach ($files as $pasteid) {
-            if ($this->exists($pasteid)) {
-                $data = $this->read($pasteid);
-                if (($data['meta']['expire_date'] ?? $time) < $time) {
-                    $pastes[] = $pasteid;
-                    if (++$count >= $batchsize) {
-                        break;
-                    }
-                }
-                if (++$opened >= $limit) {
+        $time   = time();
+        foreach (new GlobIterator($this->_expiredDirPath() . '*.' . self::ID_PATTERN) as $file) {
+            $items = explode('.', $file->getBasename(), 2);
+            if (count($items) !== 2 || !ctype_digit($items[0]) || (int) $items[0] >= $time) {
+                continue;
+            }
+            if ($this->exists($items[1])) {
+                $pastes[] = $items[1];
+                if (count($pastes) >= $batchsize) {
                     break;
                 }
+            } elseif (!unlink($file->getPathname())) {
+                // remove index entries of pastes that no longer exist
+                error_log('Error deleting stale expiry index entry: ' . $file->getPathname());
             }
         }
         return $pastes;
+    }
+
+    /**
+     * Index a paste by its expiration date, so expired pastes can be found
+     * without scanning or randomly sampling the whole data directory.
+     *
+     * @access private
+     * @param  string $pasteid
+     * @param  int    $expireDate
+     */
+    private function _indexExpiringPaste($pasteid, $expireDate)
+    {
+        $expiredDir = $this->_expiredDirPath();
+        if (!is_dir($expiredDir) && !@mkdir($expiredDir, 0700, true)) {
+            error_log('Error creating expiry index directory: ' . $expiredDir);
+            return;
+        }
+        if (!@touch($expiredDir . $expireDate . '.' . $pasteid)) {
+            error_log('Error creating expiry index entry for paste: ' . $pasteid);
+        }
+    }
+
+    /**
+     * Get the path of the expiry index directory, including a trailing directory separator.
+     *
+     * @access private
+     * @return string
+     */
+    private function _expiredDirPath()
+    {
+        return $this->_path . DIRECTORY_SEPARATOR . self::EXPIRED_DIR . DIRECTORY_SEPARATOR;
     }
 
     /**
