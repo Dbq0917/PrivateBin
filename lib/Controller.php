@@ -280,50 +280,62 @@ class Controller
         ServerSalt::setStore($this->_model->getStore());
         TrafficLimiter::setConfiguration($this->_conf);
         TrafficLimiter::setStore($this->_model->getStore());
-        $data = [];
+        // Only a request that actually stored a document may consume the traffic window.
+        $stored = false;
         try {
-            TrafficLimiter::canPass();
-            $data = $this->_request->getData($this->_conf->getKey('sizelimit'));
-        } catch (TranslatedException $e) {
-            $this->_json_error($e->getMessage());
-            return;
-        }
+            $data = [];
+            try {
+                TrafficLimiter::canPass();
+                $data = $this->_request->getData($this->_conf->getKey('sizelimit'));
+            } catch (TranslatedException $e) {
+                $this->_json_error($e->getMessage());
+                return;
+            }
 
-        $isComment = array_key_exists('pasteid', $data) &&
-            !empty($data['pasteid']) &&
-            array_key_exists('parentid', $data) &&
-            !empty($data['parentid']);
-        if (!FormatV2::isValid($data, $isComment)) {
-            $this->_json_error(I18n::_('Invalid data.'));
-            return;
-        }
+            $isComment = array_key_exists('pasteid', $data) &&
+                !empty($data['pasteid']) &&
+                array_key_exists('parentid', $data) &&
+                !empty($data['parentid']);
+            if (!FormatV2::isValid($data, $isComment)) {
+                $this->_json_error(I18n::_('Invalid data.'));
+                return;
+            }
 
-        // The user posts a comment.
-        if ($isComment) {
-            $paste = $this->_model->getPaste($data['pasteid']);
-            if ($paste->exists()) {
+            // The user posts a comment.
+            if ($isComment) {
+                $paste = $this->_model->getPaste($data['pasteid']);
+                if ($paste->exists()) {
+                    try {
+                        $comment = $paste->getComment($data['parentid']);
+                        $comment->setData($data);
+                        $comment->store();
+                        $stored = true;
+                        $this->_json_result($comment->getId());
+                    } catch (Exception $e) {
+                        $this->_json_error($e->getMessage());
+                    }
+                } else {
+                    $this->_json_error(I18n::_('Invalid data.'));
+                }
+            }
+            // The user posts a standard paste.
+            else {
                 try {
-                    $comment = $paste->getComment($data['parentid']);
-                    $comment->setData($data);
-                    $comment->store();
-                    $this->_json_result($comment->getId());
+                    $this->_model->purge();
+                    $paste = $this->_model->getPaste();
+                    $paste->setData($data);
+                    $paste->store();
+                    $stored = true;
+                    $this->_json_result($paste->getId(), ['deletetoken' => $paste->getDeleteToken()]);
                 } catch (Exception $e) {
                     $this->_json_error($e->getMessage());
                 }
-            } else {
-                $this->_json_error(I18n::_('Invalid data.'));
             }
-        }
-        // The user posts a standard paste.
-        else {
-            try {
-                $this->_model->purge();
-                $paste = $this->_model->getPaste();
-                $paste->setData($data);
-                $paste->store();
-                $this->_json_result($paste->getId(), ['deletetoken' => $paste->getDeleteToken()]);
-            } catch (Exception $e) {
-                $this->_json_error($e->getMessage());
+        } finally {
+            if ($stored) {
+                TrafficLimiter::commit();
+            } else {
+                TrafficLimiter::rollback();
             }
         }
     }

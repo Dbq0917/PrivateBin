@@ -25,6 +25,24 @@ use PrivateBin\Exception\TranslatedException;
 class TrafficLimiter extends AbstractPersistence
 {
     /**
+     * whether the current request has reserved a slot in the traffic window
+     *
+     * @access private
+     * @static
+     * @var    bool
+     */
+    private static $_reserved = false;
+
+    /**
+     * timestamp stored before the current request reserved a slot
+     *
+     * @access private
+     * @static
+     * @var    int
+     */
+    private static $_previous = 0;
+
+    /**
      * listed IPs are the only ones allowed to create, defaults to null
      *
      * @access private
@@ -204,6 +222,8 @@ class TrafficLimiter extends AbstractPersistence
         $tl = (int) self::$_store->getValue('traffic_limiter', $hash);
         self::$_store->purgeValues('traffic_limiter', $now - self::$_limit);
         if ($tl === 0 || ($tl + self::$_limit) < $now) {
+            self::$_previous = $tl;
+            self::$_reserved = true;
             if (!self::$_store->setValue((string) $now, 'traffic_limiter', $hash)) {
                 error_log('failed to store the traffic limiter, it probably contains outdated information');
             }
@@ -213,5 +233,36 @@ class TrafficLimiter extends AbstractPersistence
             'Please wait %d seconds between each post.',
             self::$_limit,
         ]);
+    }
+
+    /**
+     * keep the reservation made by canPass(), because the document was stored
+     *
+     * @access public
+     * @static
+     */
+    public static function commit()
+    {
+        self::$_reserved = false;
+    }
+
+    /**
+     * restore the timestamp from before the reservation, because no document
+     * was stored and the request should not consume the current traffic window
+     *
+     * @access public
+     * @static
+     */
+    public static function rollback()
+    {
+        if (!self::$_reserved) {
+            return;
+        }
+
+        $hash = self::getHash('sha256');
+        if (!self::$_store->setValue((string) self::$_previous, 'traffic_limiter', $hash)) {
+            error_log('failed to restore the traffic limiter, keeping the reservation to maintain the limit');
+        }
+        self::$_reserved = false;
     }
 }
